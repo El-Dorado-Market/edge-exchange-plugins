@@ -12,6 +12,7 @@ import { makeSwapuzPlugin } from './swap/central/swapuz'
 import { make0xGaslessPlugin } from './swap/defi/0x/0xGasless'
 import { makeBridgelessPlugin } from './swap/defi/bridgeless'
 import { makeCosmosIbcPlugin } from './swap/defi/cosmosIbc'
+import { makeDkitPlugin } from './swap/defi/dkit'
 import { makeFantomSonicUpgradePlugin } from './swap/defi/fantomSonicUpgrade'
 import { makeLifiPlugin } from './swap/defi/lifi'
 import { makeRangoPlugin } from './swap/defi/rango'
@@ -31,6 +32,7 @@ const plugins = {
   changehero: makeChangeHeroPlugin,
   changenow: makeChangeNowPlugin,
   cosmosibc: makeCosmosIbcPlugin,
+  dkit: makeDkitPlugin,
   exolix: makeExolixPlugin,
   godex: makeGodexPlugin,
   letsexchange: makeLetsExchangePlugin,
