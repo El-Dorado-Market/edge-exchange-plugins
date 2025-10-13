@@ -2,6 +2,7 @@ import {
   asArray,
   asBoolean,
   asEither,
+  asNumber,
   asObject,
   asOptional,
   asString,
@@ -125,6 +126,12 @@ export const asTestConfig = asObject({
       ninerealmsClientId: asOptional(asString, ''),
       thorname: asOptional(asString, 'ej'),
       thorswapApiKey: asOptional(asString)
+    }).withRest
+  ),
+  DKIT_INIT: asCorePluginInit(
+    asObject({
+      apiKey: asOptional(asString, ''),
+      defaultSlippage: asOptional(asNumber, 0.5)
     }).withRest
   ),
   TOMB_SWAP_INIT: asCorePluginInit(
