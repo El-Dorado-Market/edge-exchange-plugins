@@ -1,16 +1,17 @@
 import { gt, toFixed } from 'biggystring'
 import {
   asArray,
-  asEither,
-  asMaybe,
   asNumber,
   asObject,
   asOptional,
-  asString
+  asString,
+  asUnknown
 } from 'cleaners'
 import {
   EdgeCorePluginOptions,
-  EdgeMemo,
+  EdgeCurrencyWallet,
+  EdgeFetchFunction,
+  EdgeLog,
   EdgeSpendInfo,
   EdgeSwapInfo,
   EdgeSwapPlugin,
@@ -20,439 +21,675 @@ import {
   SwapCurrencyError
 } from 'edge-core-js/types'
 
-import {
-  checkInvalidCodes,
-  getMaxSwappable,
-  makeSwapPluginQuote,
-  SwapOrder
-} from '../../util/swapHelpers'
+import { makeSwapPluginQuote } from '../../util/swapHelpers'
 import {
   convertRequest,
-  fetchInfo,
-  fetchWaterfall,
   getAddress,
   promiseWithTimeout
 } from '../../util/utils'
 import { EdgeSwapRequestPlugin } from '../types'
 import { getEvmApprovalData } from './defiUtils'
-import { MAINNET_CODE_TRANSCRIPTION } from './thorchain/thorchain'
-import {
-  AFFILIATE_FEE_BASIS_DEFAULT,
-  EVM_CURRENCY_CODES,
-  EXCHANGE_INFO_UPDATE_FREQ_MS,
-  EXPIRATION_MS,
-  getGasLimit,
-  INVALID_CURRENCY_CODES
-} from './thorchain/thorchainCommon'
+import { getGasLimit } from './thorchain/thorchainCommon'
+
+// DKit API Types with cleaners
+const asDkitTx = asObject({
+  to: asString,
+  from: asString,
+  gas: asOptional(asString),
+  gasPrice: asOptional(asString),
+  value: asOptional(asString),
+  data: asString
+})
+
+const asDkitQuoteRoute = asObject({
+  id: asString,
+  providers: asArray(asString),
+  expectedBuyAmount: asString,
+  expectedBuyAmountMaxSlippage: asString,
+  fees: asUnknown,
+  expiration: asOptional(asString),
+  inboundAddress: asOptional(asString),
+  memo: asOptional(asString),
+  tx: asOptional(asDkitTx)
+})
+
+const asDkitQuoteParams = asObject({
+  sellAsset: asString,
+  buyAsset: asString,
+  sellAmount: asString,
+  slippage: asNumber,
+  sourceAddress: asString,
+  destinationAddress: asString,
+  includeTx: asOptional(asString, 'true')
+})
+
+const asDkitQuoteResponse = asObject({
+  quoteId: asString,
+  sellAsset: asString,
+  buyAsset: asString,
+  sellAmount: asString,
+  routes: asArray(asDkitQuoteRoute),
+  bestRoute: asOptional(asDkitQuoteRoute)
+})
+
+const asDkitErrorResponse = asObject({
+  error: asString,
+  message: asOptional(asString),
+  code: asOptional(asNumber)
+})
+
+interface ChainResult {
+  publicAddress: string
+  memo: string
+  unsignedTx?: string
+  approvalData?: EdgeTransaction
+}
+
+interface GetResultProps {
+  tx?: {
+    to?: string
+    data?: string
+  }
+  bestRoute: {
+    inboundAddress?: string
+    memo?: string
+  }
+  fromTokenId: string | null
+  fromCurrencyCode: string
+  fromWallet: EdgeCurrencyWallet
+  nativeAmount: string
+}
+
+// ============================================================================
+// CONFIGURATION
+// ============================================================================
 
 const swapInfo: EdgeSwapInfo = {
-  displayName: 'dKit',
-  isDex: true,
   pluginId: 'dkit',
+  isDex: true,
+  displayName: 'DKit',
   supportEmail: 'support@edge.app'
 }
 
-interface ThorSwapQuoteParams {
-  affiliate: string
-  affiliateFee: number
-  buyAsset: string
-  destinationAddress: string
-  includeTx: boolean
-  referer?: string
-  sellAmount: string
-  sellAsset: string
-  slippage: number
-  sourceAddress: string
-}
-
-const asEvmCleaner = asObject({
-  data: asString,
-  from: asString,
-  to: asString,
-  value: asString
-})
-
-const asThorSwapRoute = asObject({
-  // buyAsset: asString,
-  // destinationAddress: asString,
-  expectedBuyAmount: asString,
-  // expectedBuyAmountMaxSlippage: asString,
-  // fees,
-  // legs,
-  meta: asObject({
-    approvalAddress: asOptional(asString)
-  }),
-  providers: asArray(asString),
-  // sellAsset: asString,
-  // sellAmount: asString,
-  // sourceAddress: asString,
-  // totalSlippageBps: asNumber,
-  // warnings,
-  // estimatedTime,
-  expiration: asOptional(asString),
-  // inboundAddress: asOptional(asString),
-  targetAddress: asString,
-  tx: asOptional(asEither(asEvmCleaner)),
-  memo: asOptional(asString)
-  // txType
-})
-
-const asThorSwapQuoteResponse = asObject({
-  routes: asArray(asMaybe(asThorSwapRoute))
-})
-
-const asExchangeInfo = asObject({
-  swap: asObject({
-    plugins: asObject({
-      swapkit: asObject({
-        daVolatilitySpread: asOptional(asNumber),
-        affiliateFeeBasis: asOptional(asString)
-      })
-    })
-  })
-})
+const DKIT_DEFAULT_SLIPPAGE = 0.5 // 0.5%
+const DKIT_DEFAULT_EXPIRATION_MS = 1000 * 60 // 1 minute
+const DKIT_BASE_URL = 'https://api.dkit.xyz/v1'
 
 const asInitOptions = asObject({
-  appId: asOptional(asString, 'edge'),
-  affiliateFeeBasis: asOptional(asString, AFFILIATE_FEE_BASIS_DEFAULT),
-  ninerealmsClientId: asOptional(asString, ''),
-  thorname: asOptional(asString, 'ej'),
-  thorswapApiKey: asOptional(asString),
-  thorswapXApiKey: asOptional(asString)
+  apiKey: asOptional(asString),
+  defaultSlippage: asOptional(asNumber, DKIT_DEFAULT_SLIPPAGE)
 })
 
-/** Max slippage for 5% for estimated quotes */
-const DA_VOLATILITY_SPREAD_DEFAULT = 0.05
-const THORSWAP_DEFAULT_SERVERS = ['https://api.swapkit.dev']
+const EVM_CHAINS: { [key: string]: string } = {
+  ethereum: 'ETH',
+  avalanche: 'AVAX',
+  polygon: 'MATIC',
+  binancesmartchain: 'BSC',
+  optimism: 'OP',
+  arbitrum: 'ARB',
+  base: 'BASE'
+}
 
-type ExchangeInfo = ReturnType<typeof asExchangeInfo>
+const UTXO_CHAINS: { [key: string]: string } = {
+  bitcoin: 'BTC',
+  bitcoincash: 'BCH',
+  dogecoin: 'DOGE',
+  litecoin: 'LTC',
+  dash: 'DASH',
+  zcash: 'ZEC'
+}
 
-let exchangeInfo: ExchangeInfo | undefined
-let exchangeInfoLastUpdate: number = 0
+const CHAIN_MAP: { [key: string]: string } = {
+  // EVM chains
+  ...EVM_CHAINS,
 
-export function makeDkitPlugin(opts: EdgeCorePluginOptions): EdgeSwapPlugin {
-  const { io, log } = opts
-  const { fetchCors = io.fetch } = io
-  const { appId, thorname, thorswapApiKey, thorswapXApiKey } = asInitOptions(
-    opts.initOptions
-  )
-  let { affiliateFeeBasis } = asInitOptions(opts.initOptions)
+  // UTXO chains
+  ...UTXO_CHAINS,
 
-  const thorswapHeaders = {
-    'Content-Type': 'application/json',
-    'x-api-key': thorswapXApiKey,
-    referer: thorswapApiKey
+  solana: 'SOL',
+
+  // Other chains
+  cosmos: 'GAIA',
+  thorchainrune: 'THOR',
+  xrp: 'XRP',
+  polkadot: 'DOT',
+  hyperevm: 'HYPE',
+  kujira: 'KUJI',
+  maya: 'MAYA',
+  radix: 'XRD'
+}
+
+const isEvmChain = (pluginId: string): boolean => {
+  return Object.keys(EVM_CHAINS).includes(pluginId)
+}
+
+const isChainSupported = (pluginId: string): boolean => {
+  return Object.keys(CHAIN_MAP).includes(pluginId)
+}
+
+// ============================================================================
+// DKit API Quote
+// ============================================================================
+
+const dkitApiQuote = async (
+  dkitParams: Parameters<typeof asDkitQuoteParams>[0],
+  fetch: EdgeFetchFunction,
+  apiKey: string
+): Promise<ReturnType<typeof asDkitQuoteResponse>> => {
+  const cleanParams = asDkitQuoteParams(dkitParams)
+
+  if (apiKey === '') {
+    throw new Error('DKit API key is required')
   }
 
-  const fetchSwapQuoteInner = async (
-    request: EdgeSwapRequestPlugin
-  ): Promise<SwapOrder> => {
-    const {
-      fromCurrencyCode,
-      toCurrencyCode,
-      nativeAmount,
-      fromWallet,
-      fromTokenId,
-      toWallet,
-      toTokenId,
-      quoteFor
-    } = request
-    // Do not support transfer between same assets
-    if (
-      fromWallet.currencyInfo.pluginId === toWallet.currencyInfo.pluginId &&
-      request.fromCurrencyCode === request.toCurrencyCode
-    ) {
-      throw new SwapCurrencyError(swapInfo, request)
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Edge-Wallet-DKit-Plugin/1.0',
+    Accept: 'application/json',
+    'x-api-key': apiKey
+  }
+
+  const response = await promiseWithTimeout(
+    fetch(`${DKIT_BASE_URL}/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(cleanParams)
+    }),
+    10000
+  )
+
+  if (!response.ok) {
+    try {
+      const errorResponse = await response.json()
+      const cleanError = asDkitErrorResponse(errorResponse)
+      throw new Error(
+        `DKit API error: ${cleanError.error} - ${
+          cleanError?.message ?? 'Unknown error'
+        }`
+      )
+    } catch (parseError) {
+      const textResponse = await response.text()
+      throw new Error(
+        `DKit API request failed: HTTP ${response.status} - ${textResponse}`
+      )
     }
-    const reverseQuote = quoteFor === 'to'
-    const isEstimate = true
+  }
 
-    let daVolatilitySpread: number = DA_VOLATILITY_SPREAD_DEFAULT
-    const thorswapServers: string[] = THORSWAP_DEFAULT_SERVERS
+  const jsonResponse = await response.json()
+  return asDkitQuoteResponse(jsonResponse)
+}
 
-    checkInvalidCodes(INVALID_CURRENCY_CODES, request, swapInfo)
+// Convert Edge currency to DKit asset format
+const convertToDKitAsset = (
+  pluginId?: string,
+  currencyCode?: string,
+  tokenId?: string | null
+): string => {
+  if (pluginId == null || currencyCode == null) {
+    throw new Error(
+      `Invalid parameters: pluginId=${pluginId ?? 'undefined'}, currencyCode=${
+        currencyCode ?? 'undefined'
+      }`
+    )
+  }
 
-    // Grab addresses:
-    const fromAddress = await getAddress(fromWallet)
-    const toAddress = await getAddress(toWallet)
+  const chainMapping = CHAIN_MAP?.[pluginId]
+  if (chainMapping == null) {
+    throw new Error(`Unsupported chain: ${pluginId}`)
+  }
 
-    const fromMainnetCode =
-      MAINNET_CODE_TRANSCRIPTION[fromWallet.currencyInfo.pluginId]
-    const toMainnetCode =
-      MAINNET_CODE_TRANSCRIPTION[toWallet.currencyInfo.pluginId]
+  // DKit format: CHAIN.CURRENCY or CHAIN.CURRENCY-0xTOKENID
+  if (tokenId != null && tokenId !== 'null') {
+    const tokenAddress = tokenId.startsWith('0x') ? tokenId : `0x${tokenId}`
+    return asString(`${chainMapping}.${currencyCode}-${tokenAddress}`)
+  }
 
-    if (fromMainnetCode == null || toMainnetCode == null) {
-      throw new SwapCurrencyError(swapInfo, request)
-    }
+  return asString(`${chainMapping}.${currencyCode}`)
+}
 
-    const now = Date.now()
-    if (
-      now - exchangeInfoLastUpdate > EXCHANGE_INFO_UPDATE_FREQ_MS ||
-      exchangeInfo == null
-    ) {
-      try {
-        const exchangeInfoResponse = await promiseWithTimeout(
-          fetchInfo(fetchCors, `v1/exchangeInfo/${appId}`)
-        )
+// Get expiration ms
+const getExpirationMs = (expiration: string | number | undefined): Date => {
+  const expirationMs =
+    expiration != null
+      ? parseInt(`${expiration}000`)
+      : Date.now() + DKIT_DEFAULT_EXPIRATION_MS
 
-        if (exchangeInfoResponse.ok === true) {
-          exchangeInfo = asExchangeInfo(await exchangeInfoResponse.json())
-          exchangeInfoLastUpdate = now
-        } else {
-          // Error is ok. We just use defaults
-          log.warn('Error getting info server exchangeInfo. Using defaults...')
-        }
-      } catch (e: any) {
-        log.warn(
-          'Error getting info server exchangeInfo. Using defaults...',
-          e.message
-        )
+  return new Date(expirationMs)
+}
+
+type DKitErrorCode =
+  | 'unknownError'
+  | 'tradingHalted'
+  | 'providerQuoteTimeout'
+  | 'tokenNotFound'
+  | 'unsupportedChainId'
+  | 'invalidSellAmount'
+  | 'crossChainNotSupported'
+  | 'insufficientLiquidity'
+  | 'swapAmountTooSmall'
+  | 'quoteNotFound'
+  | 'dexAggregationNotSupported'
+  | 'httpError'
+  | 'missingChainflipBuyAsset'
+  | 'missingChainflipBuyChain'
+  | 'missingChainflipSellAsset'
+  | 'missingChainflipSellChain'
+
+// DKIT Error Handling - remove it if not needed
+const handleDKitError = (log: EdgeLog, error: Error, context: string): void => {
+  const errorMessage = error?.message
+  log.warn(`DKit ${context} failed: ${errorMessage}`)
+
+  // Check and replace with dkit error keys
+  const errorCategories: Record<DKitErrorCode, string> = {
+    unknownError: 'Unknown error occurred',
+    tradingHalted: 'Trading is currently halted',
+    providerQuoteTimeout: 'Provider quote request timed out',
+    tokenNotFound: 'Token not found',
+    unsupportedChainId: 'Unsupported chain ID',
+    invalidSellAmount: 'Invalid sell amount',
+    crossChainNotSupported: 'Cross-chain swaps not supported',
+    insufficientLiquidity: 'Insufficient liquidity for this swap',
+    swapAmountTooSmall: 'Swap amount is too small',
+    quoteNotFound: 'No quote available for this swap',
+    dexAggregationNotSupported: 'DEX aggregation not supported',
+    httpError: 'HTTP request failed',
+    missingChainflipBuyAsset: 'Missing Chainflip buy asset',
+    missingChainflipBuyChain: 'Missing Chainflip buy chain',
+    missingChainflipSellAsset: 'Missing Chainflip sell asset',
+    missingChainflipSellChain: 'Missing Chainflip sell chain'
+  }
+
+  const matchedCategory =
+    Object.keys(errorCategories).find(key => errorMessage.includes(key)) ??
+    'unknownError'
+
+  const errorCode = matchedCategory as DKitErrorCode
+  const errorMessageReadable = errorCategories[errorCode]
+
+  log.warn(
+    `DKit Error Code: ${errorCode} - ${errorMessageReadable} - ${errorMessage}`
+  )
+}
+
+// Add gas limit for EVM chains
+const addGasLimitIfNeeded = (
+  spendInfo: EdgeSpendInfo,
+  fromTokenId: string | null,
+  fromWallet: EdgeCurrencyWallet
+): EdgeSpendInfo => {
+  const gasLimit = getGasLimit(fromWallet.currencyInfo.pluginId, fromTokenId)
+
+  if (gasLimit != null) {
+    return {
+      ...spendInfo,
+      networkFeeOption: 'custom',
+      customNetworkFee: {
+        ...spendInfo.customNetworkFee,
+        gasLimit
       }
     }
+  }
 
-    if (exchangeInfo != null) {
-      const { swapkit } = exchangeInfo.swap.plugins
-      affiliateFeeBasis = swapkit.affiliateFeeBasis ?? affiliateFeeBasis
-      daVolatilitySpread =
-        swapkit.daVolatilitySpread ?? DA_VOLATILITY_SPREAD_DEFAULT
+  return spendInfo
+}
+
+// Prepare spend info helper
+const prepareSpendInfo = (
+  fromChainId: string,
+  chainResult: ChainResult,
+  newRequest: EdgeSwapRequestPlugin,
+  swapInfo: EdgeSwapInfo,
+  nativeAmount: string,
+  toNativeAmount: string,
+  fromAddress: string,
+  toAddress: string,
+  fromTokenId: string | null,
+  fromWallet: EdgeCurrencyWallet,
+  toWallet: EdgeCurrencyWallet
+): EdgeSpendInfo => {
+  const spendInfo: EdgeSpendInfo = {
+    tokenId: newRequest.fromTokenId,
+    spendTargets: [
+      {
+        nativeAmount,
+        publicAddress: chainResult.publicAddress
+      }
+    ],
+    networkFeeOption: 'high',
+    assetAction: { assetActionType: 'swap' },
+    savedAction: {
+      actionType: 'swap',
+      swapInfo,
+      isEstimate: true,
+      toAsset: {
+        pluginId: newRequest.toWallet.currencyInfo.pluginId,
+        tokenId: newRequest.toTokenId,
+        nativeAmount: toNativeAmount
+      },
+      fromAsset: {
+        pluginId: newRequest.fromWallet.currencyInfo.pluginId,
+        tokenId: newRequest.fromTokenId,
+        nativeAmount
+      },
+      payoutAddress:
+        fromChainId === 'solana'
+          ? toAddress
+          : newRequest.toWallet.currencyInfo.currencyCode,
+      payoutWalletId:
+        fromChainId === 'solana' ? toWallet.id : newRequest.toWallet.id,
+      refundAddress:
+        fromChainId === 'solana'
+          ? fromAddress
+          : newRequest.fromWallet.currencyInfo.currencyCode
+    }
+  }
+
+  if (fromChainId === 'solana') {
+    spendInfo.memos = []
+    spendInfo.otherParams = { unsignedTx: chainResult.unsignedTx }
+  } else {
+    spendInfo.memos =
+      chainResult.memo != null
+        ? [{ type: 'text', value: chainResult.memo }]
+        : undefined
+    spendInfo.otherParams = { outputSort: 'targets' }
+  }
+
+  if (isEvmChain(fromChainId)) {
+    return addGasLimitIfNeeded(spendInfo, fromTokenId, fromWallet)
+  }
+
+  return spendInfo
+}
+
+// Get approval for EVM chains
+const getApproval = async (
+  fromTokenId: string | null,
+  fromCurrencyCode: string,
+  fromWallet: EdgeCurrencyWallet,
+  publicAddress: string,
+  nativeAmount: string,
+  log: EdgeLog
+): Promise<EdgeTransaction | undefined> => {
+  if (
+    fromTokenId == null ||
+    fromCurrencyCode === fromWallet.currencyInfo.currencyCode ||
+    publicAddress == null
+  ) {
+    return undefined
+  }
+
+  const sourceTokenContractAddress = fromTokenId.startsWith('0x')
+    ? fromTokenId
+    : `0x${fromTokenId}`
+
+  try {
+    const approvalTx = await getEvmApprovalData({
+      contractAddress: publicAddress,
+      assetAddress: sourceTokenContractAddress,
+      nativeAmount
+    })
+
+    if (approvalTx != null) {
+      const spendInfo: EdgeSpendInfo = {
+        tokenId: null,
+        memos: [{ type: 'hex', value: approvalTx }],
+        spendTargets: [
+          {
+            nativeAmount: '0',
+            publicAddress: sourceTokenContractAddress
+          }
+        ],
+        networkFeeOption: 'high',
+        assetAction: { assetActionType: 'tokenApproval' },
+        savedAction: {
+          actionType: 'tokenApproval',
+          tokenApproved: {
+            pluginId: fromWallet.currencyInfo.pluginId,
+            tokenId: fromTokenId,
+            nativeAmount
+          },
+          tokenContractAddress: sourceTokenContractAddress,
+          contractAddress: publicAddress
+        }
+      }
+      return await fromWallet.makeSpend(spendInfo)
+    }
+  } catch (error) {
+    log.warn(`Token approval check failed: ${(error as Error)?.message ?? ''}`)
+  }
+
+  return undefined
+}
+
+const getResult = async (
+  fromChainId: string,
+  props: GetResultProps,
+  log: EdgeLog
+): Promise<ChainResult> => {
+  const {
+    tx,
+    bestRoute,
+    fromTokenId,
+    fromCurrencyCode,
+    fromWallet,
+    nativeAmount
+  } = props
+
+  const publicAddress = tx?.to ?? bestRoute.inboundAddress ?? ''
+  const memo =
+    tx?.data != null ? tx.data.replace(/^0x/, '') : bestRoute.memo ?? ''
+
+  if (EVM_CHAINS[fromChainId] != null) {
+    const response: ChainResult = {
+      publicAddress,
+      memo
     }
 
-    const volatilitySpreadFinal = daVolatilitySpread // Might add a likeKind spread later
-
-    //
-    // Get Quote
-    //
-    if (reverseQuote) {
-      throw new SwapCurrencyError(swapInfo, request)
+    if (
+      fromTokenId != null &&
+      fromCurrencyCode !== fromWallet.currencyInfo.currencyCode &&
+      publicAddress !== ''
+    ) {
+      response.approvalData = await getApproval(
+        fromTokenId,
+        fromCurrencyCode,
+        fromWallet,
+        publicAddress,
+        nativeAmount,
+        log
+      )
     }
+
+    return response
+  }
+
+  if (fromChainId === 'solana') {
+    if (tx == null || tx.data == null) {
+      throw new Error('Solana transaction missing required data')
+    }
+
+    return {
+      unsignedTx: tx.data,
+      memo: bestRoute.memo ?? '',
+      publicAddress: bestRoute.inboundAddress ?? ''
+    }
+  }
+
+  return {
+    publicAddress,
+    memo
+  }
+}
+
+export const makeDkitPlugin = (opts: EdgeCorePluginOptions): EdgeSwapPlugin => {
+  const {
+    log,
+    io: { fetch }
+  } = opts
+
+  const { apiKey, defaultSlippage } = asInitOptions(opts.initOptions)
+
+  const fetchSwapQuoteInner = async (
+    newRequest: EdgeSwapRequestPlugin
+  ): Promise<EdgeSwapQuote> => {
+    const {
+      fromWallet,
+      toWallet,
+      fromTokenId,
+      toTokenId,
+      nativeAmount,
+      quoteFor
+    } = newRequest
+
+    const fromCurrencyCode = newRequest.fromCurrencyCode
+    const toCurrencyCode = newRequest.toCurrencyCode
+
+    // Basic validation
+    if (
+      fromWallet == null ||
+      toWallet == null ||
+      fromCurrencyCode == null ||
+      toCurrencyCode == null
+    ) {
+      throw new SwapCurrencyError(swapInfo, newRequest)
+    }
+
+    // Chain validation
+    if (
+      !isChainSupported(fromWallet.currencyInfo.pluginId) ||
+      !isChainSupported(toWallet.currencyInfo.pluginId)
+    ) {
+      throw new SwapCurrencyError(swapInfo, newRequest)
+    }
+
+    // Reverse quote is not supported
+    if (quoteFor === 'to') {
+      throw new SwapCurrencyError(swapInfo, {
+        fromWallet,
+        toWallet,
+        fromTokenId: newRequest.fromTokenId,
+        toTokenId: newRequest.toTokenId,
+        nativeAmount: newRequest.nativeAmount,
+        quoteFor: newRequest.quoteFor
+      })
+    }
+
+    // Grab addresses
+    const fromAddress = await getAddress(fromWallet)
+    const toAddress = await getAddress(toWallet)
 
     const sellAmount = await fromWallet.nativeToDenomination(
       nativeAmount,
       fromCurrencyCode
     )
 
-    const quoteParams: ThorSwapQuoteParams = {
-      sellAsset:
-        `${fromMainnetCode}.${fromCurrencyCode}` +
-        (fromTokenId != null ? `-0x${fromTokenId}` : ''),
-      buyAsset:
-        `${toMainnetCode}.${toCurrencyCode}` +
-        (toTokenId != null ? `-0x${toTokenId}` : ''),
+    // Asset conversion
+    const sellAsset = convertToDKitAsset(
+      fromWallet.currencyInfo.pluginId,
+      fromCurrencyCode,
+      fromTokenId
+    )
+    const buyAsset = convertToDKitAsset(
+      toWallet.currencyInfo.pluginId,
+      toCurrencyCode,
+      toTokenId
+    )
+
+    const quoteParams = {
+      sellAsset,
+      buyAsset,
       sellAmount,
-      slippage: volatilitySpreadFinal * 100,
-      destinationAddress: toAddress,
+      slippage: defaultSlippage,
       sourceAddress: fromAddress,
-      includeTx: true,
-      referer: thorswapApiKey,
-      affiliate: thorname,
-      affiliateFee: parseInt(affiliateFeeBasis)
-    }
-    const sourceTokenContractAddress =
-      fromTokenId != null ? `0x${fromTokenId}` : undefined
-    const uri = `quote`
-
-    const thorSwapResponse = await fetchWaterfall(
-      fetchCors,
-      thorswapServers,
-      uri,
-      {
-        method: 'POST',
-        headers: thorswapHeaders,
-        body: JSON.stringify(quoteParams)
-      }
-    )
-
-    if (!thorSwapResponse.ok) {
-      const responseText = await thorSwapResponse.text()
-      if (responseText.includes('No routes found for ')) {
-        log.warn('No routes found')
-        throw new SwapCurrencyError(swapInfo, request)
-      }
-      throw new Error(
-        `SwapKit could not get thorswap quote: ${JSON.stringify(
-          responseText,
-          null,
-          2
-        )}`
-      )
+      destinationAddress: toAddress,
+      includeTx: true
     }
 
-    const thorSwapJson = await thorSwapResponse.json()
-    const thorSwapQuote = asThorSwapQuoteResponse(thorSwapJson)
-
-    const routes = thorSwapQuote.routes.filter(
-      (r: any): r is ReturnType<typeof asThorSwapRoute> => r != null
-    )
-
-    const thorSwap = routes
-      .sort((a, b) => (gt(a.expectedBuyAmount, b.expectedBuyAmount) ? -1 : 1))
-      .find(
-        route =>
-          // route.providers.length > 1 &&
-          route.providers.includes('THORCHAIN') ||
-          route.providers.includes('MAYACHAIN')
-      )
-
-    if (thorSwap == null) {
-      throw new SwapCurrencyError(swapInfo, request)
+    let dkitQuote: ReturnType<typeof asDkitQuoteResponse>
+    try {
+      dkitQuote = await dkitApiQuote(quoteParams, fetch, apiKey)
+    } catch (error) {
+      handleDKitError(log, error as Error, 'DKit API Quote Request')
+      throw new SwapCurrencyError(swapInfo, newRequest)
     }
 
-    const { expectedBuyAmount, providers, targetAddress, expiration } = thorSwap
+    // Select the best route
+    const bestRoute = dkitQuote?.routes?.sort((a, b) =>
+      gt(a.expectedBuyAmount, b.expectedBuyAmount) ? -1 : 1
+    )?.[0]
 
+    if (bestRoute == null) {
+      log.warn(`No valid route found for swap from ${sellAsset} to ${buyAsset}`)
+      throw new SwapCurrencyError(swapInfo, newRequest)
+    }
+
+    const {
+      expectedBuyAmount: buyAmount,
+      providers,
+      tx,
+      expiration
+    } = bestRoute
+
+    const provider = providers?.[0] ?? 'UNKNOWN'
+
+    // Calculate amounts
     const toNativeAmount = toFixed(
-      await toWallet.denominationToNative(expectedBuyAmount, toCurrencyCode),
+      await toWallet.denominationToNative(buyAmount, toCurrencyCode),
       0,
       0
     )
 
-    let memoType: EdgeMemo['type'] = 'hex'
-    let memo = ''
+    const fromChainId = fromWallet?.currencyInfo?.pluginId
 
-    const publicAddress = targetAddress
-    let approvalData
-    let preTx: EdgeTransaction | undefined
-
-    const evmTransaction = asMaybe(asEvmCleaner)(thorSwap.tx)
-    if (evmTransaction != null) {
-      // EVM
-      if (fromMainnetCode !== fromCurrencyCode) {
-        if (sourceTokenContractAddress == null) {
-          throw new Error(
-            `Missing sourceTokenContractAddress for ${fromMainnetCode}`
-          )
-        }
-
-        const dexContractAddress = asString(thorSwap.meta.approvalAddress)
-
-        // Check if token approval is required and return necessary data field
-        approvalData = await getEvmApprovalData({
-          contractAddress: dexContractAddress,
-          assetAddress: sourceTokenContractAddress,
-          nativeAmount
-        })
-        if (approvalData != null) {
-          const spendInfo: EdgeSpendInfo = {
-            // Token approvals only spend the parent currency
-            tokenId: null,
-            memos: [{ type: 'hex', value: approvalData }],
-            spendTargets: [
-              {
-                nativeAmount: '0',
-                publicAddress: sourceTokenContractAddress
-              }
-            ],
-            networkFeeOption: 'high',
-            assetAction: {
-              assetActionType: 'tokenApproval'
-            },
-            savedAction: {
-              actionType: 'tokenApproval',
-              tokenApproved: {
-                pluginId: fromWallet.currencyInfo.pluginId,
-                tokenId: fromTokenId,
-                nativeAmount
-              },
-              tokenContractAddress: sourceTokenContractAddress,
-              contractAddress: dexContractAddress
-            }
-          }
-          preTx = await request.fromWallet.makeSpend(spendInfo)
-        }
-      }
-      memo = evmTransaction.data.replace(/^0x/, '')
-    } else {
-      // UTXO
-      if (
-        // Cannot yet do tokens on non-EVM chains
-        fromMainnetCode !== fromCurrencyCode ||
-        // Require memo existence for UTXO chains
-        thorSwap.memo == null
-      ) {
-        throw new SwapCurrencyError(swapInfo, request)
-      }
-      memo = thorSwap.memo
-      memoType = 'text'
-    }
-
-    const spendInfo: EdgeSpendInfo = {
-      tokenId: request.fromTokenId,
-      spendTargets: [
-        {
-          nativeAmount,
-          publicAddress
-        }
-      ],
-      networkFeeOption: 'high',
-      assetAction: {
-        assetActionType: 'swap'
+    const chainResult = await getResult(
+      fromChainId,
+      {
+        tx,
+        bestRoute,
+        fromTokenId,
+        fromCurrencyCode,
+        fromWallet,
+        nativeAmount
       },
-      memos: memo == null ? undefined : [{ type: memoType, value: memo }],
-      savedAction: {
-        actionType: 'swap',
-        swapInfo,
-        isEstimate,
-        toAsset: {
-          pluginId: request.toWallet.currencyInfo.pluginId,
-          tokenId: request.toTokenId,
-          nativeAmount: toNativeAmount
-        },
-        fromAsset: {
-          pluginId: request.fromWallet.currencyInfo.pluginId,
-          tokenId: request.fromTokenId,
-          nativeAmount
-        },
-        payoutAddress: toAddress,
-        payoutWalletId: toWallet.id,
-        refundAddress: fromAddress
-      },
-      otherParams: {
-        outputSort: 'targets'
-      }
-    }
+      log
+    )
 
-    if (EVM_CURRENCY_CODES[fromMainnetCode]) {
-      if (fromMainnetCode === fromCurrencyCode) {
-        // For mainnet coins of EVM chains, use gasLimit override since makeSpend doesn't
-        // know how to estimate an ETH spend with extra data
-        const gasLimit = getGasLimit(fromMainnetCode, fromTokenId)
-        if (gasLimit != null) {
-          spendInfo.customNetworkFee = {
-            ...spendInfo.customNetworkFee,
-            gasLimit
-          }
-        }
-      }
-    }
+    const spendInfo = prepareSpendInfo(
+      fromChainId,
+      chainResult,
+      newRequest,
+      swapInfo,
+      nativeAmount,
+      toNativeAmount,
+      fromAddress,
+      toAddress,
+      fromTokenId,
+      fromWallet,
+      toWallet
+    )
 
-    const providersStr = providers.join(' -> ')
-    const notes = `DEX Providers: ${providersStr}`
+    const notes = `Provider: ${provider}\nQuote ID: ${dkitQuote.quoteId}`
 
-    const expirationMs =
-      expiration != null
-        ? parseInt(`${expiration}000`) // expiration provided as seconds
-        : Date.now() + EXPIRATION_MS
-
-    return {
-      request,
+    return await makeSwapPluginQuote({
+      request: newRequest,
       spendInfo,
       swapInfo,
       fromNativeAmount: nativeAmount,
-      expirationDate: new Date(expirationMs),
-      preTx,
+      minReceiveAmount: toNativeAmount,
+      expirationDate: getExpirationMs(expiration),
+      preTx: chainResult.approvalData,
       metadataNotes: notes
-    }
+    })
   }
 
   const out: EdgeSwapPlugin = {
     swapInfo,
-
-    async fetchSwapQuote(req: EdgeSwapRequest): Promise<EdgeSwapQuote> {
-      const request = convertRequest(req)
-
-      const newRequest = await getMaxSwappable(fetchSwapQuoteInner, request)
-      const swapOrder = await fetchSwapQuoteInner(newRequest)
-      return await makeSwapPluginQuote(swapOrder)
+    fetchSwapQuote: async (request: EdgeSwapRequest) => {
+      return await fetchSwapQuoteInner(convertRequest(request))
     }
   }
+
   return out
 }
