@@ -27,8 +27,8 @@ import { arrrCurrencyInfo } from './fakeArrrInfo'
 import { makeFakePlugin } from './fakeCurrencyPlugin'
 import { asTestConfig } from './testconfig'
 
-const DUMP_USER_FILE = './fakeUserDump.json'
-const config = makeConfig(asTestConfig, './testconfig.json')
+const DUMP_USER_FILE = './test/fakeUserDump.json'
+const config = makeConfig(asTestConfig, './test/testconfig.json')
 
 const asFakeUser = asObject({
   username: asString,
@@ -91,6 +91,136 @@ async function fetchQuote(
     return null
   }
 }
+// @typescript-eslint/no-unused-vars
+async function testCustomWallets(account: EdgeAccount): Promise<void> {
+  try {
+    const customBtcMnemonic = 'orchard motor define accuse adjust park scout seed security only loyal bonus'
+    const customEthMnemonic = 'orchard motor define accuse adjust park scout seed security only loyal bonus'
+
+    // const customBtcPrivateKey = '' // BTC
+    // const customEthPrivateKey = '' // ETH (0x...)
+
+    console.log('Creating custom BTC wallet...')
+    const customBtcWalletInfo = await account.createCurrencyWallet(
+      'wallet:bitcoin',
+      {
+        mnemonic: customBtcMnemonic,
+        // privateKey: customBtcPrivateKey, // Alternative to mnemonic
+        fiatCurrencyCode: 'iso:USD'
+      }
+    )
+
+    console.log('Creating custom ETH wallet...')
+    const customEthWalletInfo = await account.createCurrencyWallet(
+      'wallet:ethereum',
+      {
+        mnemonic: customEthMnemonic,
+        // privateKey: customEthPrivateKey, // Alternative to mnemonic
+        fiatCurrencyCode: 'iso:USD'
+      }
+    )
+
+    const customBtcWallet = await account.waitForCurrencyWallet(
+      customBtcWalletInfo.id
+    )
+    const customEthWallet = await account.waitForCurrencyWallet(
+      customEthWalletInfo.id
+    )
+
+    await customBtcWallet.changePaused(false)
+    await customEthWallet.changePaused(false)
+
+    const btcAddress = await customBtcWallet.getReceiveAddress({
+      tokenId: null
+    })
+    const ethAddress = await customEthWallet.getReceiveAddress({
+      tokenId: null
+    })
+
+    console.log('Custom BTC Address:', btcAddress.publicAddress)
+    console.log('Custom ETH Address:', ethAddress.publicAddress)
+
+    console.log('Testing swap between custom wallets...')
+    await fetchQuote({
+      fromWallet: customBtcWallet,
+      fromCurrencyCode: 'BTC',
+      toWallet: customEthWallet,
+      toCurrencyCode: 'ETH',
+        exchangeAmount: '6000', // ~$3 in BTC (6000 satoshi)
+      quoteFor: 'from',
+      account
+    })
+    console.log('Custom wallet test completed successfully!')
+  } catch (error: any) {
+    console.log('Custom wallet test error:', error.message)
+    console.log('Stack:', error.stack)
+  }
+}
+// @typescript-eslint/no-unused-vars
+// async function testCustomWalletsWithPrivateKeys(
+//   account: EdgeAccount
+// ): Promise<void> {
+//   try {
+//     const customBtcPrivateKey =
+//       'L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1' // Example BTC private key (WIF format)
+//     const customEthPrivateKey =
+//       '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' // Example ETH private key (hex format)
+
+//     console.log('Creating custom BTC wallet with private key...')
+//     const customBtcWalletInfo = await account.createCurrencyWallet(
+//       'wallet:bitcoin',
+//       {
+//         privateKey: customBtcPrivateKey,
+//         fiatCurrencyCode: 'iso:USD'
+//       }
+//     )
+
+//     console.log('Creating custom ETH wallet with private key...')
+//     const customEthWalletInfo = await account.createCurrencyWallet(
+//       'wallet:ethereum',
+//       {
+//         privateKey: customEthPrivateKey,
+//         fiatCurrencyCode: 'iso:USD'
+//       }
+//     )
+
+//     const customBtcWallet = await account.waitForCurrencyWallet(
+//       customBtcWalletInfo.id
+//     )
+//     const customEthWallet = await account.waitForCurrencyWallet(
+//       customEthWalletInfo.id
+//     )
+
+//     await customBtcWallet.changePaused(false)
+//     await customEthWallet.changePaused(false)
+
+//     const btcAddress = await customBtcWallet.getReceiveAddress({
+//       tokenId: null
+//     })
+//     const ethAddress = await customEthWallet.getReceiveAddress({
+//       tokenId: null
+//     })
+
+//     console.log('Custom BTC Address:', btcAddress.publicAddress)
+//     console.log('Custom ETH Address:', ethAddress.publicAddress)
+
+//     console.log('Testing swap between custom wallets with private keys...')
+//     await fetchQuote({
+//       fromWallet: customBtcWallet,
+//       fromCurrencyCode: 'BTC',
+//       toWallet: customEthWallet,
+//       toCurrencyCode: 'ETH',
+//       exchangeAmount: '100000', // 0.001 BTC in satoshi (small amount for testing)
+//       quoteFor: 'from',
+//       account
+//     })
+
+//     console.log('Custom wallet with private keys test completed successfully!')
+//   } catch (error: any) {
+//     console.log('Custom wallet with private keys test error:', error.message)
+//     console.log('Stack:', error.stack)
+//   }
+// }
 
 async function main(): Promise<void> {
   const { avalanche, ethereum, polygon } = accountBasedPlugins
@@ -146,7 +276,7 @@ async function main(): Promise<void> {
     const world = await makeFakeEdgeWorld(fakeUsers, {})
     context = await world.makeEdgeContext({
       ...contextOpts,
-      allowNetworkAccess: false // Disable network access for testing
+      allowNetworkAccess: true // Enable network access for DKit testing
     })
     account = await context.loginWithKey('bob', loginKey, {
       pauseWallets: true
@@ -182,7 +312,7 @@ async function main(): Promise<void> {
   // Get wallet info
   const btcInfo = await account.getFirstWalletInfo('wallet:bitcoin')
   const bchInfo = await account.getFirstWalletInfo('wallet:bitcoincash')
-  // const ethInfo = await account.getFirstWalletInfo('wallet:ethereum')
+  const ethInfo = await account.getFirstWalletInfo('wallet:ethereum')
   // const avaxInfo = await account.getFirstWalletInfo('wallet:avalanche')
   // const arrrInfo = await account.getFirstWalletInfo('wallet:piratechain')
   // const maticInfo = await account.getFirstWalletInfo('wallet:polygon')
@@ -192,7 +322,7 @@ async function main(): Promise<void> {
 
   console.log('=== Wallet Info ===')
   console.log('BTC Info:', btcInfo?.id)
-  // console.log('ETH Info:', ethInfo?.id)
+  console.log('ETH Info:', ethInfo?.id)
   // console.log('AVAX Info:', avaxInfo?.id)
   // console.log('MATIC Info:', maticInfo?.id)
   // console.log('DOGE Info:', dogeInfo?.id)
@@ -202,7 +332,7 @@ async function main(): Promise<void> {
   // Create wallets
   const btcWallet = await account.waitForCurrencyWallet(btcInfo?.id ?? '')
   const bchWallet = await account.waitForCurrencyWallet(bchInfo?.id ?? '')
-  // const ethWallet = await account.waitForCurrencyWallet(ethInfo?.id ?? '')
+  const ethWallet = await account.waitForCurrencyWallet(ethInfo?.id ?? '')
   // const avaxWallet = await account.waitForCurrencyWallet(avaxInfo?.id ?? '')
   // const arrrWallet = await account.waitForCurrencyWallet(arrrInfo?.id ?? '')
   // const maticWallet = await account.waitForCurrencyWallet(maticInfo?.id ?? '')
@@ -211,12 +341,12 @@ async function main(): Promise<void> {
   // const thorWallet = await account.waitForCurrencyWallet(thorInfo?.id ?? '')
 
   // Unpause wallets
-  // await ethWallet.changePaused(false)
+  await ethWallet.changePaused(false)
   // await avaxWallet.changePaused(false)
   // await maticWallet.changePaused(false)
 
   console.log('=== Wallets Created ===')
-  // console.log('ETH Wallet ID:', ethWallet.id)
+  console.log('ETH Wallet ID:', ethWallet.id)
   // console.log('AVAX Wallet ID:', avaxWallet.id)
   // console.log('MATIC Wallet ID:', maticWallet.id)
 
@@ -350,6 +480,35 @@ async function main(): Promise<void> {
   //     exchangeAmount: '10',
   //     quoteFor: 'from'
   //   })
+
+  // Test DKit - BTC -> ETH (UTXO to EVM)
+  console.log('=== Testing DKit BTC -> ETH ===')
+  await fetchQuote({
+    fromWallet: btcWallet,
+    fromCurrencyCode: 'BTC',
+    toWallet: ethWallet,
+    toCurrencyCode: 'ETH',
+    exchangeAmount: '10000', // ~$3 in BTC (10000 satoshi)
+    quoteFor: 'from',
+    account
+  })
+
+  // Test DKit - ETH -> BTC (EVM to UTXO)
+  console.log('=== Testing DKit ETH -> BTC ===')
+  await fetchQuote({
+    fromWallet: ethWallet,
+    fromCurrencyCode: 'ETH',
+    toWallet: btcWallet,
+    toCurrencyCode: 'BTC',
+    exchangeAmount: '10000000000000000', // ~$3 in ETH (10000000000000000 wei)
+    quoteFor: 'from',
+    account
+  })
+
+  console.log('=== Testing Custom Wallets ===')
+  await testCustomWallets(account)
+
+  // await testCustomWalletsWithPrivateKeys(account)
 
   console.log('-----------------------------')
   console.log('=== Extended Network Test Complete ===')

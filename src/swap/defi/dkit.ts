@@ -1,11 +1,11 @@
 import { gt, toFixed } from 'biggystring'
 import {
   asArray,
+  asBoolean,
   asNumber,
   asObject,
   asOptional,
-  asString,
-  asUnknown
+  asString
 } from 'cleaners'
 import {
   EdgeCorePluginOptions,
@@ -32,25 +32,68 @@ import { getEvmApprovalData } from './defiUtils'
 import { getGasLimit } from './thorchain/thorchainCommon'
 
 // DKit API Types with cleaners
-const asDkitTx = asObject({
-  to: asString,
-  from: asString,
-  gas: asOptional(asString),
-  gasPrice: asOptional(asString),
-  value: asOptional(asString),
-  data: asString
-})
 
 const asDkitQuoteRoute = asObject({
-  id: asString,
-  providers: asArray(asString),
+  sellAsset: asString,
+  buyAsset: asString,
+  sellAmount: asString,
   expectedBuyAmount: asString,
   expectedBuyAmountMaxSlippage: asString,
-  fees: asUnknown,
-  expiration: asOptional(asString),
   inboundAddress: asOptional(asString),
+  destinationAddress: asString,
   memo: asOptional(asString),
-  tx: asOptional(asDkitTx)
+  expiration: asOptional(asString),
+  totalSlippageBps: asNumber,
+  estimatedTime: asObject({
+    inbound: asNumber,
+    swap: asNumber,
+    outbound: asNumber,
+    total: asNumber
+  }),
+  fees: asArray(
+    asObject({
+      type: asString,
+      amount: asString,
+      asset: asString,
+      chain: asString,
+      protocol: asString
+    })
+  ),
+  legs: asArray(
+    asObject({
+      provider: asString,
+      sellAsset: asString,
+      sellAmount: asString,
+      buyAsset: asString,
+      buyAmount: asString,
+      buyAmountMaxSlippage: asString,
+      fees: asArray(
+        asObject({
+          type: asString,
+          amount: asString,
+          asset: asString,
+          chain: asString,
+          protocol: asString
+        })
+      )
+    })
+  ),
+  providers: asArray(asString),
+  warnings: asArray(asString),
+  meta: asObject({
+    priceImpact: asNumber,
+    assets: asArray(
+      asObject({
+        asset: asString,
+        price: asNumber,
+        image: asString
+      })
+    ),
+    affiliate: asString,
+    affiliateFee: asNumber,
+    tags: asArray(asString),
+    txType: asOptional(asString)
+  })
 })
 
 const asDkitQuoteParams = asObject({
@@ -60,16 +103,12 @@ const asDkitQuoteParams = asObject({
   slippage: asNumber,
   sourceAddress: asString,
   destinationAddress: asString,
-  includeTx: asOptional(asString, 'true')
+  includeTx: asOptional(asBoolean, true)
 })
 
 const asDkitQuoteResponse = asObject({
   quoteId: asString,
-  sellAsset: asString,
-  buyAsset: asString,
-  sellAmount: asString,
-  routes: asArray(asDkitQuoteRoute),
-  bestRoute: asOptional(asDkitQuoteRoute)
+  routes: asArray(asDkitQuoteRoute)
 })
 
 const asDkitErrorResponse = asObject({
@@ -167,10 +206,7 @@ const isChainSupported = (pluginId: string): boolean => {
   return Object.keys(CHAIN_MAP).includes(pluginId)
 }
 
-// ============================================================================
 // DKit API Quote
-// ============================================================================
-
 const dkitApiQuote = async (
   dkitParams: Parameters<typeof asDkitQuoteParams>[0],
   fetch: EdgeFetchFunction,
@@ -178,15 +214,13 @@ const dkitApiQuote = async (
 ): Promise<ReturnType<typeof asDkitQuoteResponse>> => {
   const cleanParams = asDkitQuoteParams(dkitParams)
 
-  if (apiKey === '') {
-    throw new Error('DKit API key is required')
-  }
-
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': 'Edge-Wallet-DKit-Plugin/1.0',
-    Accept: 'application/json',
-    'x-api-key': apiKey
+    Accept: 'application/json'
+  }
+
+  if (apiKey !== '') {
+    headers['x-api-key'] = apiKey
   }
 
   const response = await promiseWithTimeout(
@@ -198,25 +232,27 @@ const dkitApiQuote = async (
     10000
   )
 
+  const responseText = await response.text()
+
   if (!response.ok) {
+    let errorMessage = `DKit API request failed: HTTP ${response.status}`
+
     try {
-      const errorResponse = await response.json()
-      const cleanError = asDkitErrorResponse(errorResponse)
-      throw new Error(
-        `DKit API error: ${cleanError.error} - ${
-          cleanError?.message ?? 'Unknown error'
-        }`
-      )
-    } catch (parseError) {
-      const textResponse = await response.text()
-      throw new Error(
-        `DKit API request failed: HTTP ${response.status} - ${textResponse}`
-      )
+      const errorData = JSON.parse(responseText)
+      const cleanError = asDkitErrorResponse(errorData)
+      errorMessage = `DKit API error: ${cleanError.error} - ${
+        cleanError?.message ?? 'Unknown error'
+      }`
+    } catch {
+      errorMessage = `DKit API request failed: HTTP ${response.status} - ${
+        responseText !== '' ? responseText : 'Empty response'
+      }`
     }
+
+    throw new Error(errorMessage)
   }
 
-  const jsonResponse = await response.json()
-  return asDkitQuoteResponse(jsonResponse)
+  return asDkitQuoteResponse(JSON.parse(responseText))
 }
 
 // Convert Edge currency to DKit asset format
@@ -248,7 +284,7 @@ const convertToDKitAsset = (
 }
 
 // Get expiration ms
-const getExpirationMs = (expiration: string | number | undefined): Date => {
+const getExpirationMs = (expiration: string | number | null = null): Date => {
   const expirationMs =
     expiration != null
       ? parseInt(`${expiration}000`)
@@ -390,7 +426,7 @@ const prepareSpendInfo = (
     spendInfo.otherParams = { unsignedTx: chainResult.unsignedTx }
   } else {
     spendInfo.memos =
-      chainResult.memo != null
+      chainResult.memo != null && chainResult.memo !== ''
         ? [{ type: 'text', value: chainResult.memo }]
         : undefined
     spendInfo.otherParams = { outputSort: 'targets' }
@@ -477,7 +513,12 @@ const getResult = async (
     nativeAmount
   } = props
 
-  const publicAddress = tx?.to ?? bestRoute.inboundAddress ?? ''
+  const publicAddress =
+    tx?.to ?? bestRoute.inboundAddress ?? bestRoute.destinationAddress ?? ''
+
+  if (publicAddress === '') {
+    throw new Error(`No valid public address found for ${fromChainId} chain`)
+  }
   const memo =
     tx?.data != null ? tx.data.replace(/^0x/, '') : bestRoute.memo ?? ''
 
@@ -543,8 +584,9 @@ export const makeDkitPlugin = (opts: EdgeCorePluginOptions): EdgeSwapPlugin => {
       quoteFor
     } = newRequest
 
-    const fromCurrencyCode = newRequest.fromCurrencyCode
-    const toCurrencyCode = newRequest.toCurrencyCode
+    // Get currency codes from wallet info
+    const fromCurrencyCode = fromWallet.currencyInfo.currencyCode
+    const toCurrencyCode = toWallet.currencyInfo.currencyCode
 
     // Basic validation
     if (
@@ -609,7 +651,7 @@ export const makeDkitPlugin = (opts: EdgeCorePluginOptions): EdgeSwapPlugin => {
 
     let dkitQuote: ReturnType<typeof asDkitQuoteResponse>
     try {
-      dkitQuote = await dkitApiQuote(quoteParams, fetch, apiKey)
+      dkitQuote = await dkitApiQuote(quoteParams, fetch, apiKey, log)
     } catch (error) {
       handleDKitError(log, error as Error, 'DKit API Quote Request')
       throw new SwapCurrencyError(swapInfo, newRequest)
